@@ -1,5 +1,5 @@
 import React from 'react';
-import { Typography, Card, Tabs, Tag, Table, Divider, Alert, Row, Col } from 'antd';
+import { Typography, Card, Tabs, Tag, Table, Divider, Alert, Row, Col, Space, Button } from 'antd';
 import { LOG_ACTION_OPTIONS } from '../../constants/logActions';
 
 const { Title, Text, Paragraph } = Typography;
@@ -47,6 +47,44 @@ const ApiDocsPage: React.FC = () => {
     },
   ];
 
+  const commonMailFetchParams = [
+    { name: 'email', type: 'string', required: false, desc: '目标邮箱地址（当 auto=true 时可省略）' },
+    { name: 'auto', type: 'boolean', required: false, desc: '设为 true 时自动分配一个未使用邮箱并标记已用，默认 false' },
+    { name: 'group', type: 'string', required: false, desc: '配合 auto=true 指定分配分组' },
+    { name: 'mailbox', type: 'string', required: false, desc: '邮件文件夹：inbox 或 junk，默认 inbox' },
+    { name: 'limit', type: 'integer', required: false, desc: '返回/检索数量上限（1-100）' },
+    { name: 'from', type: 'string', required: false, desc: '发件人模糊过滤（不区分大小写）' },
+    { name: 'subject', type: 'string', required: false, desc: '邮件主题模糊过滤（不区分大小写）' },
+    { name: 'since', type: 'string | number', required: false, desc: '仅返回此时间之后的邮件（ISO 8601 或 Unix 秒/毫秒）' },
+    { name: 'match', type: 'string', required: false, desc: '正则表达式，匹配正文/主题并提取到 message.matched' },
+    { name: 'includeHtml', type: 'boolean', required: false, desc: '是否返回原始 html 字段（默认 false，可大幅节省 LLM Token）' },
+    { name: 'maxTextLength', type: 'integer', required: false, desc: '限制单封邮件 text 最大字符数（100-50000）' },
+    { name: 'waitSeconds', type: 'integer', required: false, desc: '短轮询等待秒数（0-30），服务端每 2 秒检查一次直到匹配' },
+    { name: 'socks5', type: 'string', required: false, desc: 'SOCKS5 代理地址' },
+    { name: 'http', type: 'string', required: false, desc: 'HTTP 代理地址' },
+  ];
+
+  const llmDocLinks = [
+    {
+      key: 'llms',
+      name: 'LLM 专用文档 (llms.txt)',
+      url: `${baseUrl}/llms.txt`,
+      desc: '精简的 Markdown 接口手册，可直接粘贴或提供给 AI Agent 阅读',
+    },
+    {
+      key: 'openapi',
+      name: 'OpenAPI 3.0 Schema',
+      url: `${baseUrl}/openapi.json`,
+      desc: '标准 OpenAPI JSON，可一键导入 Dify / Coze / GPTs / LangChain 等平台',
+    },
+    {
+      key: 'swagger',
+      name: '交互式 Swagger UI',
+      url: `${baseUrl}/docs`,
+      desc: '可视化在线调试外部 /api/* 接口',
+    },
+  ];
+
   const apiEndpoints = [
     {
       name: '获取邮箱地址',
@@ -77,17 +115,12 @@ const ApiDocsPage: React.FC = () => {
       name: '获取最新邮件',
       method: 'GET/POST',
       path: '/api/mail_new',
-      description: '获取指定邮箱的最新一封邮件。只要邮箱地址存在于系统中即可获取。',
-      params: [
-        { name: 'email', type: 'string', required: true, desc: '邮箱地址' },
-        { name: 'mailbox', type: 'string', required: false, desc: '邮件文件夹，默认 inbox' },
-        { name: 'socks5', type: 'string', required: false, desc: 'SOCKS5 代理地址' },
-        { name: 'http', type: 'string', required: false, desc: 'HTTP 代理地址' },
-      ],
+      description: '获取最新匹配的邮件（默认 limit=1，默认不返回 html 以节省上下文，支持短轮询等待与正则提取）。',
+      params: commonMailFetchParams,
       example: `curl -X POST "${baseUrl}/api/mail_new" \\
   -H "X-API-Key: sk_your_api_key" \\
   -H "Content-Type: application/json" \\
-  -d '{"email": "example@outlook.com"}'`,
+  -d '{"email": "example@outlook.com", "from": "github", "waitSeconds": 15, "match": "(\\\\d{6})"}'`,
       successResponse: `{
   "success": true,
   "data": {
@@ -99,7 +132,9 @@ const ApiDocsPage: React.FC = () => {
         "id": "AAMk...",
         "subject": "验证码邮件",
         "from": "noreply@example.com",
-        "text": "您的验证码是 123456"
+        "text": "您的验证码是 123456",
+        "date": "2026-12-02T10:00:00.000Z",
+        "matched": "123456"
       }
     ],
     "method": "graph_api"
@@ -115,32 +150,27 @@ const ApiDocsPage: React.FC = () => {
 }`,
     },
     {
-      name: '获取邮件文本 (脚本)',
+      name: '获取邮件文本 (脚本/LLM)',
       method: 'GET/POST',
       path: '/api/mail_text',
-      description: '专门为脚本设计的轻量接口，返回 `text/plain` 格式的内容。支持正则表达式提取验证码。',
+      description: '默认检索最近 5 封匹配邮件并提取纯文本或正则结果。支持 format=text|json 与 waitSeconds 长轮询。',
       params: [
-        { name: 'email', type: 'string', required: true, desc: '邮箱地址' },
-        { name: 'match', type: 'string', required: false, desc: '正则表达式 (例如 `\\d{6}`)' },
+        ...commonMailFetchParams,
+        { name: 'format', type: 'string', required: false, desc: '返回格式：text（默认纯文本）或 json' },
       ],
-      example: `# 获取验证码
-curl "${baseUrl}/api/mail_text?email=example@outlook.com&match=\\d{6}" \\
+      example: `# 等待并提取 6 位验证码
+curl "${baseUrl}/api/mail_text?email=example@outlook.com&from=github&match=(\\\\d{6})&waitSeconds=15" \\
   -H "X-API-Key: sk_your_api_key"`,
       successResponse: `123456`,
       errorResponse: `Error: No match found`,
     },
     {
-      name: '获取所有邮件',
+      name: '获取多封邮件',
       method: 'GET/POST',
       path: '/api/mail_all',
-      description: '获取指定邮箱的所有邮件。只要邮箱地址存在于系统中即可获取。',
-      params: [
-        { name: 'email', type: 'string', required: true, desc: '邮箱地址' },
-        { name: 'mailbox', type: 'string', required: false, desc: '邮件文件夹，默认 inbox' },
-        { name: 'socks5', type: 'string', required: false, desc: 'SOCKS5 代理地址' },
-        { name: 'http', type: 'string', required: false, desc: 'HTTP 代理地址' },
-      ],
-      example: `curl "${baseUrl}/api/mail_all?email=example@outlook.com" \\
+      description: '获取多封匹配邮件（默认 limit=20，最大 100；默认省略 html 以节省 LLM Token）。',
+      params: commonMailFetchParams,
+      example: `curl "${baseUrl}/api/mail_all?email=example@outlook.com&limit=10" \\
   -H "X-API-Key: sk_your_api_key"`,
       successResponse: `{
   "success": true,
@@ -308,6 +338,39 @@ curl "${baseUrl}/api/mail_text?email=example@outlook.com&match=\\d{6}" \\
         showIcon
         style={{ marginBottom: 24 }}
       />
+
+      <Card title="AI / LLM 接入文档" style={{ marginBottom: 24 }}>
+        <Alert
+          message="可直接提供给 AI / Agent / Dify / Coze / GPTs 使用"
+          description="以下端点无需后台登录即可访问：/llms.txt 为精简 Markdown 说明，/openapi.json 为标准 OpenAPI 3.0 Schema，/docs 为交互式 Swagger UI。"
+          type="success"
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+        <Table
+          dataSource={llmDocLinks}
+          columns={[
+            { title: '文档类型', dataIndex: 'name', key: 'name' },
+            {
+              title: '地址',
+              dataIndex: 'url',
+              key: 'url',
+              render: (url: string) => (
+                <Space>
+                  <Text code copyable>{url}</Text>
+                  <Button type="link" size="small" href={url} target="_blank" rel="noreferrer">
+                    打开
+                  </Button>
+                </Space>
+              ),
+            },
+            { title: '说明', dataIndex: 'desc', key: 'desc' },
+          ]}
+          pagination={false}
+          size="small"
+          rowKey="key"
+        />
+      </Card>
 
       <Card title="认证方式" style={{ marginBottom: 24 }}>
         <Alert
