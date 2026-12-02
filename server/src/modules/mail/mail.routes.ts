@@ -1,24 +1,16 @@
-import { type FastifyPluginAsync } from 'fastify';
+import { type FastifyPluginAsync, type FastifyReply, type FastifyRequest, type RouteHandlerMethod } from 'fastify';
 import { mailService } from './mail.service.js';
 import { poolService } from './pool.service.js';
 import { emailService } from '../email/email.service.js';
-import { MAIL_LOG_ACTIONS } from './mail.actions.js';
-import { z } from 'zod';
+import { MAIL_LOG_ACTIONS, type MailLogAction } from './mail.actions.js';
+import {
+    groupFilterSchema,
+    mailRequestSchema,
+    mailTextRequestSchema,
+    normalizeMailRequest,
+} from './mail.schema.js';
+import { mailOpenApiSchemas } from './mail.openapi.js';
 import { AppError } from '../../plugins/error.js';
-
-// 邮件请求 Schema
-const mailRequestSchema = z.object({
-    email: z.string().email(),
-    mailbox: z.string().default('inbox'),
-    socks5: z.string().optional(),
-    http: z.string().optional(),
-});
-
-// 纯文本邮件请求 Schema
-const mailTextRequestSchema = z.object({
-    email: z.string().email(),
-    match: z.string().optional(), // 正则表达式 (可选)
-});
 
 function getErrorStatusCode(err: unknown): number {
     if (!err || typeof err !== 'object') {
@@ -47,20 +39,186 @@ function hasErrorCode(err: unknown, code: string): boolean {
     return (err as { code?: unknown }).code === code;
 }
 
-function getGroupNameFromRequest(method: string, query: unknown, body: unknown): string | undefined {
-    const params = (method === 'GET' ? query : body) as Record<string, unknown> | undefined;
-    const groupName = params?.group;
-    return typeof groupName === 'string' ? groupName : undefined;
+function getRequestParams(request: FastifyRequest): unknown {
+    return request.method === 'GET' ? request.query : (request.body ?? {});
+}
+
+async function allocateUnusedEmail(apiKeyId: number, groupName?: string) {
+    for (let i = 0; i < 3; i++) {
+        const email = await poolService.getUnusedEmail(apiKeyId, groupName);
+        if (!email) {
+            const stats = await poolService.getStats(apiKeyId, groupName);
+            throw new AppError(
+                'NO_UNUSED_EMAIL',
+                `No unused emails available${groupName ? ` in group '${groupName}'` : ''}. Used: ${stats.used}/${stats.total}`,
+                400
+            );
+        }
+
+        try {
+            await poolService.markUsed(apiKeyId, email.id);
+            return email;
+        } catch (err: unknown) {
+            if (hasErrorCode(err, 'ALREADY_USED')) {
+                continue;
+            }
+            throw err;
+        }
+    }
+
+    throw new AppError('CONCURRENCY_LIMIT', 'System busy, please try again', 429);
+}
+
+async function resolveMailCredentials(
+    apiKeyId: number,
+    options: { email?: string; auto?: boolean; group?: string }
+) {
+    if (options.email) {
+        const emailAccount = await emailService.getByEmail(options.email);
+        if (!emailAccount) {
+            throw new AppError('EMAIL_NOT_FOUND', 'Email account not found', 404);
+        }
+        await poolService.assertEmailAccessible(apiKeyId, emailAccount.id, emailAccount.groupId ?? null);
+
+        return {
+            id: emailAccount.id,
+            email: emailAccount.email,
+            clientId: emailAccount.clientId,
+            refreshToken: emailAccount.refreshToken!,
+            autoAssigned: false,
+            fetchStrategy: emailAccount.fetchStrategy,
+        };
+    }
+
+    if (options.auto) {
+        const allocated = await allocateUnusedEmail(apiKeyId, options.group);
+        return {
+            id: allocated.id,
+            email: allocated.email,
+            clientId: allocated.clientId,
+            refreshToken: allocated.refreshToken!,
+            autoAssigned: true,
+            fetchStrategy: allocated.fetchStrategy,
+        };
+    }
+
+    throw new AppError('EMAIL_REQUIRED', 'email is required (or set auto=true to allocate automatically)', 400);
 }
 
 const mailRoutes: FastifyPluginAsync = async (fastify) => {
-    // 所有路由需要 API Key 认证
     fastify.addHook('preHandler', fastify.authenticateApiKey);
 
+    const registerGetAndPost = (
+        path: string,
+        meta: {
+            tags: readonly string[];
+            summary: string;
+            description: string;
+            security: readonly Record<string, readonly string[]>[];
+            paramsSchema: Record<string, unknown>;
+        },
+        handler: RouteHandlerMethod
+    ) => {
+        fastify.get(
+            path,
+            {
+                schema: {
+                    tags: [...meta.tags],
+                    summary: meta.summary,
+                    description: meta.description,
+                    security: meta.security as unknown as Record<string, string[]>[],
+                    querystring: meta.paramsSchema,
+                },
+            },
+            handler
+        );
+
+        fastify.post(
+            path,
+            {
+                schema: {
+                    tags: [...meta.tags],
+                    summary: meta.summary,
+                    description: meta.description,
+                    security: meta.security as unknown as Record<string, string[]>[],
+                    body: meta.paramsSchema,
+                },
+            },
+            handler
+        );
+    };
+
+    const handleMailFetch = async (
+        request: FastifyRequest,
+        action: MailLogAction,
+        defaultLimit: number
+    ) => {
+        const startTime = Date.now();
+        const parsed = mailRequestSchema.parse(getRequestParams(request));
+        const input = normalizeMailRequest(parsed);
+
+        if (!request.apiKey?.id) {
+            throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
+        }
+        fastify.assertApiPermission(request, action);
+
+        const credentials = await resolveMailCredentials(request.apiKey.id, {
+            email: input.email,
+            auto: input.auto,
+            group: input.group,
+        });
+
+        try {
+            const result = await mailService.getEmails(credentials, {
+                mailbox: input.mailbox,
+                limit: input.limit ?? defaultLimit,
+                from: input.from,
+                subject: input.subject,
+                since: input.since,
+                match: input.match,
+                includeHtml: input.includeHtml,
+                maxTextLength: input.maxTextLength,
+                waitSeconds: input.waitSeconds,
+                socks5: input.socks5,
+                http: input.http,
+            });
+
+            await mailService.updateEmailStatus(credentials.id, true);
+            await mailService.logApiCall(
+                action,
+                request.apiKey.id,
+                credentials.id,
+                request.ip,
+                200,
+                Date.now() - startTime,
+                request.id
+            );
+
+            return {
+                success: true,
+                data: result,
+                email: credentials.email,
+            };
+        } catch (err: unknown) {
+            const statusCode = getErrorStatusCode(err);
+            await mailService.updateEmailStatus(credentials.id, false, getErrorMessage(err));
+            await mailService.logApiCall(
+                action,
+                request.apiKey.id,
+                credentials.id,
+                request.ip,
+                statusCode,
+                Date.now() - startTime,
+                request.id
+            );
+            throw err;
+        }
+    };
+
     // ========================================
-    // 新增：获取一个未使用的邮箱地址 (带重试机制)
+    // 获取一个未使用的邮箱地址 (带重试机制)
     // ========================================
-    fastify.all('/get-email', async (request) => {
+    registerGetAndPost('/get-email', mailOpenApiSchemas.getEmail, async (request) => {
         const startTime = Date.now();
         try {
             if (!request.apiKey?.id) {
@@ -68,47 +226,26 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
             }
             fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.GET_EMAIL);
 
-            const groupName = getGroupNameFromRequest(request.method, request.query, request.body);
+            const { group } = groupFilterSchema.parse(getRequestParams(request));
+            const email = await allocateUnusedEmail(request.apiKey.id, group);
 
-            // 重试 3 次，防止并发冲突
-            for (let i = 0; i < 3; i++) {
-                const email = await poolService.getUnusedEmail(request.apiKey.id, groupName);
-                if (!email) {
-                    const stats = await poolService.getStats(request.apiKey.id, groupName);
-                    throw new AppError(
-                        'NO_UNUSED_EMAIL',
-                        `No unused emails available${groupName ? ` in group '${groupName}'` : ''}. Used: ${stats.used}/${stats.total}`,
-                        400
-                    );
-                }
+            await mailService.logApiCall(
+                MAIL_LOG_ACTIONS.GET_EMAIL,
+                request.apiKey.id,
+                email.id,
+                request.ip,
+                200,
+                Date.now() - startTime,
+                request.id
+            );
 
-                try {
-                    await poolService.markUsed(request.apiKey.id, email.id);
-                    await mailService.logApiCall(
-                        MAIL_LOG_ACTIONS.GET_EMAIL,
-                        request.apiKey.id,
-                        email.id,
-                        request.ip,
-                        200,
-                        Date.now() - startTime,
-                        request.id
-                    );
-                    return {
-                        success: true,
-                        data: {
-                            email: email.email,
-                            id: email.id,
-                        },
-                    };
-                } catch (err: unknown) {
-                    if (hasErrorCode(err, 'ALREADY_USED')) {
-                        continue;
-                    }
-                    throw err;
-                }
-            }
-
-            throw new AppError('CONCURRENCY_LIMIT', 'System busy, please try again', 429);
+            return {
+                success: true,
+                data: {
+                    email: email.email,
+                    id: email.id,
+                },
+            };
         } catch (err: unknown) {
             await mailService.logApiCall(
                 MAIL_LOG_ACTIONS.GET_EMAIL,
@@ -124,47 +261,64 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
     });
 
     // ========================================
-    // 获取最新邮件（必须指定 email）
+    // 获取最新邮件（默认 limit=1，支持过滤与短轮询）
     // ========================================
-    fastify.all('/mail_new', async (request) => {
+    registerGetAndPost('/mail_new', mailOpenApiSchemas.mailNew, async (request) => {
+        return handleMailFetch(request, MAIL_LOG_ACTIONS.MAIL_NEW, 1);
+    });
+
+    // ========================================
+    // 获取匹配邮件的纯文本或正则提取结果 (脚本与 LLM 友好)
+    // ========================================
+    registerGetAndPost('/mail_text', mailOpenApiSchemas.mailText, async (request, reply: FastifyReply) => {
         const startTime = Date.now();
-        const input = mailRequestSchema.parse(
-            request.method === 'GET' ? request.query : request.body
-        );
-
-        if (!request.apiKey?.id) {
-            throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
-        }
-        fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.MAIL_NEW);
-
-        // 查找邮箱
-        const emailAccount = await emailService.getByEmail(input.email);
-        if (!emailAccount) {
-            throw new AppError('EMAIL_NOT_FOUND', 'Email account not found', 404);
-        }
-        await poolService.assertEmailAccessible(request.apiKey.id, emailAccount.id, emailAccount.groupId ?? null);
-
-        const credentials = {
-            id: emailAccount.id,
-            email: emailAccount.email,
-            clientId: emailAccount.clientId,
-            refreshToken: emailAccount.refreshToken!,
-            autoAssigned: false,
-            fetchStrategy: emailAccount.fetchStrategy,
-        };
+        let format: 'text' | 'json' = 'text';
+        let emailId: number | undefined;
 
         try {
+            const parsed = mailTextRequestSchema.parse(getRequestParams(request));
+            format = parsed.format;
+            const input = normalizeMailRequest(parsed);
+
+            if (!request.apiKey?.id) {
+                throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
+            }
+            fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.MAIL_TEXT);
+
+            const credentials = await resolveMailCredentials(request.apiKey.id, {
+                email: input.email,
+                auto: input.auto,
+                group: input.group,
+            });
+            emailId = credentials.id;
+
             const result = await mailService.getEmails(credentials, {
                 mailbox: input.mailbox,
-                limit: 1,
+                limit: input.limit ?? 5,
+                from: input.from,
+                subject: input.subject,
+                since: input.since,
+                match: input.match,
+                includeHtml: false,
+                maxTextLength: input.maxTextLength,
+                waitSeconds: input.waitSeconds,
                 socks5: input.socks5,
                 http: input.http,
             });
 
             await mailService.updateEmailStatus(credentials.id, true);
 
+            if (!result.messages || result.messages.length === 0) {
+                const notFoundCode = input.match ? 'NO_MATCH_FOUND' : 'NO_MESSAGES_FOUND';
+                const notFoundMsg = input.match ? 'No match found' : 'No messages found';
+                throw new AppError(notFoundCode, notFoundMsg, 404);
+            }
+
+            const message = result.messages[0];
+            const content = input.match ? (message.matched ?? message.text) : message.text;
+
             await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_NEW,
+                MAIL_LOG_ACTIONS.MAIL_TEXT,
                 request.apiKey.id,
                 credentials.id,
                 request.ip,
@@ -173,230 +327,67 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
                 request.id
             );
 
-            return {
-                success: true,
-                data: result,
-                email: credentials.email,
-            };
-        } catch (err: unknown) {
-            await mailService.updateEmailStatus(credentials.id, false, getErrorMessage(err));
-            await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_NEW,
-                request.apiKey.id,
-                credentials.id,
-                request.ip,
-                500,
-                Date.now() - startTime,
-                request.id
-            );
-            throw err;
-        }
-    });
+            if (format === 'json') {
+                return {
+                    success: true,
+                    data: {
+                        email: credentials.email,
+                        content,
+                        message,
+                    },
+                };
+            }
 
-    // ========================================
-    // 新增：获取最新邮件的纯文本内容 (脚本友好)
-    // ========================================
-    fastify.all('/mail_text', async (request, reply) => {
-        const startTime = Date.now();
-        const input = mailTextRequestSchema.parse(
-            request.method === 'GET' ? request.query : request.body
-        );
-
-        if (!request.apiKey?.id) {
-            reply.code(401).type('text/plain').send('Error: API Key required');
-            return;
-        }
-        try {
-            fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.MAIL_TEXT);
+            return reply.type('text/plain').send(content);
         } catch (err: unknown) {
-            const message = getErrorMessage(err);
             const statusCode = getErrorStatusCode(err);
+            const message = getErrorMessage(err);
+
+            if (emailId !== undefined && statusCode >= 500) {
+                await mailService.updateEmailStatus(emailId, false, message);
+            }
             await mailService.logApiCall(
                 MAIL_LOG_ACTIONS.MAIL_TEXT,
                 request.apiKey?.id,
-                undefined,
+                emailId,
                 request.ip,
                 statusCode,
                 Date.now() - startTime,
                 request.id
             );
-            reply.code(statusCode).type('text/plain').send(`Error: ${message}`);
-            return;
-        }
 
-        const emailAccount = await emailService.getByEmail(input.email);
-        if (!emailAccount) {
-            reply.code(404).type('text/plain').send('Error: Email account not found');
-            return;
-        }
-        await poolService.assertEmailAccessible(request.apiKey.id, emailAccount.id, emailAccount.groupId ?? null);
-
-        const credentials = {
-            id: emailAccount.id,
-            email: emailAccount.email,
-            clientId: emailAccount.clientId,
-            refreshToken: emailAccount.refreshToken!,
-            autoAssigned: false,
-            fetchStrategy: emailAccount.fetchStrategy,
-        };
-
-        try {
-            const result = await mailService.getEmails(credentials, {
-                mailbox: 'inbox',
-                limit: 1, // 只取最新一封
-            });
-
-            await mailService.updateEmailStatus(credentials.id, true);
-            await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_TEXT,
-                request.apiKey.id,
-                credentials.id,
-                request.ip,
-                200,
-                Date.now() - startTime,
-                request.id
-            );
-
-            if (!result.messages || result.messages.length === 0) {
-                reply.type('text/plain').send('Error: No messages found');
-                return;
+            if (format === 'json') {
+                throw err;
             }
-
-            const message = result.messages[0];
-            // 优先使用 text 字段
-            let content = message.text || '';
-
-            // 如果指定了正则匹配
-            if (input.match) {
-                try {
-                    const regex = new RegExp(input.match);
-                    const match = content.match(regex);
-                    if (match) {
-                        // 如果有捕获组，返回第一个捕获组；否则返回整个匹配
-                        content = match[1] || match[0];
-                    } else {
-                        reply.code(404).type('text/plain').send('Error: No match found');
-                        return;
-                    }
-                } catch (_e) {
-                    reply.code(400).type('text/plain').send('Error: Invalid regex pattern');
-                    return;
-                }
-            }
-
-            return reply.type('text/plain').send(content);
-
-        } catch (err: unknown) {
-            await mailService.updateEmailStatus(credentials.id, false, getErrorMessage(err));
-            await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_TEXT,
-                request.apiKey.id,
-                credentials.id,
-                request.ip,
-                500,
-                Date.now() - startTime,
-                request.id
-            );
-            reply.code(500).type('text/plain').send(`Error: ${getErrorMessage(err)}`);
+            return reply.code(statusCode).type('text/plain').send(`Error: ${message}`);
         }
     });
 
     // ========================================
-    // 获取所有邮件（必须指定 email）
+    // 获取所有邮件（默认 limit=20，支持过滤与短轮询）
     // ========================================
-    fastify.all('/mail_all', async (request) => {
-        const startTime = Date.now();
-        const input = mailRequestSchema.parse(
-            request.method === 'GET' ? request.query : request.body
-        );
-
-        if (!request.apiKey?.id) {
-            throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
-        }
-        fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.MAIL_ALL);
-
-        const emailAccount = await emailService.getByEmail(input.email);
-        if (!emailAccount) {
-            throw new AppError('EMAIL_NOT_FOUND', 'Email account not found', 404);
-        }
-        await poolService.assertEmailAccessible(request.apiKey.id, emailAccount.id, emailAccount.groupId ?? null);
-
-        const credentials = {
-            id: emailAccount.id,
-            email: emailAccount.email,
-            clientId: emailAccount.clientId,
-            refreshToken: emailAccount.refreshToken!,
-            autoAssigned: false,
-            fetchStrategy: emailAccount.fetchStrategy,
-        };
-
-        try {
-            const result = await mailService.getEmails(credentials, {
-                mailbox: input.mailbox,
-                socks5: input.socks5,
-                http: input.http,
-            });
-
-            await mailService.updateEmailStatus(credentials.id, true);
-
-            await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_ALL,
-                request.apiKey.id,
-                credentials.id,
-                request.ip,
-                200,
-                Date.now() - startTime,
-                request.id
-            );
-
-            return {
-                success: true,
-                data: result,
-                email: credentials.email,
-            };
-        } catch (err: unknown) {
-            await mailService.updateEmailStatus(credentials.id, false, getErrorMessage(err));
-            await mailService.logApiCall(
-                MAIL_LOG_ACTIONS.MAIL_ALL,
-                request.apiKey.id,
-                credentials.id,
-                request.ip,
-                500,
-                Date.now() - startTime,
-                request.id
-            );
-            throw err;
-        }
+    registerGetAndPost('/mail_all', mailOpenApiSchemas.mailAll, async (request) => {
+        return handleMailFetch(request, MAIL_LOG_ACTIONS.MAIL_ALL, 20);
     });
 
     // ========================================
     // 清空邮箱（必须指定 email）
     // ========================================
-    fastify.all('/process-mailbox', async (request) => {
+    registerGetAndPost('/process-mailbox', mailOpenApiSchemas.processMailbox, async (request) => {
         const startTime = Date.now();
-        const input = mailRequestSchema.parse(
-            request.method === 'GET' ? request.query : request.body
-        );
+        const parsed = mailRequestSchema.parse(getRequestParams(request));
+        const input = normalizeMailRequest(parsed);
 
         if (!request.apiKey?.id) {
             throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
         }
         fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.PROCESS_MAILBOX);
 
-        const emailAccount = await emailService.getByEmail(input.email);
-        if (!emailAccount) {
-            throw new AppError('EMAIL_NOT_FOUND', 'Email account not found', 404);
+        if (!input.email) {
+            throw new AppError('EMAIL_REQUIRED', 'email is required', 400);
         }
-        await poolService.assertEmailAccessible(request.apiKey.id, emailAccount.id, emailAccount.groupId ?? null);
 
-        const credentials = {
-            id: emailAccount.id,
-            email: emailAccount.email,
-            clientId: emailAccount.clientId,
-            refreshToken: emailAccount.refreshToken!,
-            autoAssigned: false,
-            fetchStrategy: emailAccount.fetchStrategy,
-        };
+        const credentials = await resolveMailCredentials(request.apiKey.id, { email: input.email });
 
         try {
             const result = await mailService.processMailbox(credentials, {
@@ -406,7 +397,6 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
             });
 
             await mailService.updateEmailStatus(credentials.id, true);
-
             await mailService.logApiCall(
                 MAIL_LOG_ACTIONS.PROCESS_MAILBOX,
                 request.apiKey.id,
@@ -429,7 +419,7 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
                 request.apiKey.id,
                 credentials.id,
                 request.ip,
-                500,
+                getErrorStatusCode(err),
                 Date.now() - startTime,
                 request.id
             );
@@ -440,7 +430,7 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
     // ========================================
     // 列出系统 ACTIVE 邮箱（支持分组过滤）
     // ========================================
-    fastify.all('/list-emails', async (request) => {
+    registerGetAndPost('/list-emails', mailOpenApiSchemas.listEmails, async (request) => {
         const startTime = Date.now();
         try {
             if (!request.apiKey?.id) {
@@ -448,8 +438,7 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
             }
             fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.LIST_EMAILS);
 
-            const groupName = getGroupNameFromRequest(request.method, request.query, request.body);
-
+            const { group: groupName } = groupFilterSchema.parse(getRequestParams(request));
             const result = await emailService.list({ page: 1, pageSize: 1000, status: 'ACTIVE', groupName });
             const scope = await poolService.getApiKeyScope(request.apiKey.id);
             const scopedEmails = result.list.filter((emailItem: { id: number; groupId: number | null }) => {
@@ -482,7 +471,7 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
                 success: true,
                 data: {
                     total: emails.length,
-                    emails: emails,
+                    emails,
                 },
             };
         } catch (err: unknown) {
@@ -502,14 +491,15 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
     // ========================================
     // 邮箱池统计（支持分组过滤）
     // ========================================
-    fastify.all('/pool-stats', async (request) => {
+    registerGetAndPost('/pool-stats', mailOpenApiSchemas.poolStats, async (request) => {
         const startTime = Date.now();
         try {
             if (!request.apiKey?.id) {
                 throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
             }
             fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.POOL_STATS);
-            const groupName = getGroupNameFromRequest(request.method, request.query, request.body);
+
+            const { group: groupName } = groupFilterSchema.parse(getRequestParams(request));
             const stats = await poolService.getStats(request.apiKey.id, groupName);
 
             await mailService.logApiCall(
@@ -540,14 +530,15 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
     // ========================================
     // 重置邮箱池（支持分组过滤）
     // ========================================
-    fastify.all('/reset-pool', async (request) => {
+    registerGetAndPost('/reset-pool', mailOpenApiSchemas.resetPool, async (request) => {
         const startTime = Date.now();
         try {
             if (!request.apiKey?.id) {
                 throw new AppError('AUTH_REQUIRED', 'API Key required', 401);
             }
             fastify.assertApiPermission(request, MAIL_LOG_ACTIONS.POOL_RESET);
-            const groupName = getGroupNameFromRequest(request.method, request.query, request.body);
+
+            const { group: groupName } = groupFilterSchema.parse(getRequestParams(request));
             await poolService.reset(request.apiKey.id, groupName);
 
             await mailService.logApiCall(
@@ -560,7 +551,12 @@ const mailRoutes: FastifyPluginAsync = async (fastify) => {
                 request.id
             );
 
-            return { success: true, data: { message: `Pool reset successfully${groupName ? ` for group '${groupName}'` : ''}` } };
+            return {
+                success: true,
+                data: {
+                    message: `Pool reset successfully${groupName ? ` for group '${groupName}'` : ''}`,
+                },
+            };
         } catch (err: unknown) {
             await mailService.logApiCall(
                 MAIL_LOG_ACTIONS.POOL_RESET,

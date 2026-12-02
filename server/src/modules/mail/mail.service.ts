@@ -6,6 +6,11 @@ import { setCache, getCache } from '../../lib/redis.js';
 import { proxyFetch } from '../../lib/proxy.js';
 import prisma from '../../lib/prisma.js';
 import type { MailRequestInput } from './mail.schema.js';
+import {
+    filterAndFormatMessages,
+    type FormattedEmailMessage,
+    type RawEmailMessage,
+} from './mail.utils.js';
 import Imap from 'node-imap';
 import { simpleParser, type ParsedMail, type Source } from 'mailparser';
 
@@ -447,88 +452,145 @@ export const mailService = {
     },
 
     /**
-     * 获取邮件（主入口）- 支持 Graph API 和 IMAP 回退
+     * 获取邮件（主入口）- 支持 Graph API 和 IMAP 回退，支持过滤、精简输出与短轮询等待
      */
     async getEmails(
         credentials: Credentials,
-        options: { mailbox: string; limit?: number; socks5?: string; http?: string }
-    ) {
+        options: {
+            mailbox: string;
+            limit?: number;
+            from?: string;
+            subject?: string;
+            since?: string | number;
+            match?: string;
+            includeHtml?: boolean;
+            maxTextLength?: number;
+            waitSeconds?: number;
+            socks5?: string;
+            http?: string;
+        }
+    ): Promise<{
+        email: string;
+        mailbox: string;
+        count: number;
+        messages: FormattedEmailMessage[];
+        method: string;
+    }> {
         const proxyConfig = { socks5: options.socks5, http: options.http };
         const strategy: MailFetchStrategy = credentials.fetchStrategy || 'GRAPH_FIRST';
-        const limit = options.limit || 100;
+        const targetLimit = options.limit || 20;
+        const hasFilter = Boolean(options.from || options.subject || options.since !== undefined || options.match);
+        const fetchLimit = hasFilter ? Math.min(Math.max(targetLimit * 5, 25), 100) : targetLimit;
 
-        const fetchViaGraph = async () => {
-            const tokenResult = await this.getGraphAccessToken(credentials, proxyConfig);
-            if (!tokenResult) {
-                throw new AppError('GRAPH_TOKEN_FAILED', 'Failed to get Graph API access token', 502);
-            }
-            if (!tokenResult.hasMailRead) {
-                throw new AppError('GRAPH_SCOPE_MISSING', 'Graph token missing Mail.Read scope', 502);
-            }
-
-            logger.info({ email: credentials.email, strategy }, 'Using Graph API for email retrieval');
-            const messages = await this.getEmailsViaGraphApi(
-                tokenResult.accessToken,
-                options.mailbox,
-                limit,
-                proxyConfig
-            );
-
-            return {
-                email: credentials.email,
-                mailbox: options.mailbox,
-                count: messages.length,
-                messages,
-                method: 'graph_api',
-            };
-        };
-
-        const fetchViaImap = async () => {
-            logger.info({ email: credentials.email, strategy }, 'Using IMAP for email retrieval');
-            const imapToken = await this.getImapAccessToken(credentials, proxyConfig);
-            if (!imapToken) {
-                throw new AppError('IMAP_TOKEN_FAILED', 'Failed to get IMAP access token', 502);
-            }
-
-            const authString = this.generateAuthString(credentials.email, imapToken);
-            const messages = await this.getEmailsViaImap(
-                credentials.email,
-                authString,
-                options.mailbox,
-                limit
-            );
-
-            return {
-                email: credentials.email,
-                mailbox: options.mailbox,
-                count: messages.length,
-                messages,
-                method: 'imap',
-            };
-        };
-
-        if (strategy === 'GRAPH_ONLY') {
-            return fetchViaGraph();
-        }
-
-        if (strategy === 'IMAP_ONLY') {
-            return fetchViaImap();
-        }
-
-        if (strategy === 'IMAP_FIRST') {
+        if (options.match) {
             try {
-                return await fetchViaImap();
-            } catch (imapErr) {
-                logger.warn({ imapErr, email: credentials.email }, 'IMAP failed, fallback to Graph API');
+                new RegExp(options.match);
+            } catch {
+                throw new AppError('INVALID_REGEX', 'Invalid regex pattern in match parameter', 400);
+            }
+        }
+
+        const fetchRawOnce = async (): Promise<{ messages: RawEmailMessage[]; method: string }> => {
+            const fetchViaGraph = async () => {
+                const tokenResult = await this.getGraphAccessToken(credentials, proxyConfig);
+                if (!tokenResult) {
+                    throw new AppError('GRAPH_TOKEN_FAILED', 'Failed to get Graph API access token', 502);
+                }
+                if (!tokenResult.hasMailRead) {
+                    throw new AppError('GRAPH_SCOPE_MISSING', 'Graph token missing Mail.Read scope', 502);
+                }
+
+                logger.info({ email: credentials.email, strategy }, 'Using Graph API for email retrieval');
+                const messages = await this.getEmailsViaGraphApi(
+                    tokenResult.accessToken,
+                    options.mailbox,
+                    fetchLimit,
+                    proxyConfig
+                );
+
+                return { messages, method: 'graph_api' };
+            };
+
+            const fetchViaImap = async () => {
+                logger.info({ email: credentials.email, strategy }, 'Using IMAP for email retrieval');
+                const imapToken = await this.getImapAccessToken(credentials, proxyConfig);
+                if (!imapToken) {
+                    throw new AppError('IMAP_TOKEN_FAILED', 'Failed to get IMAP access token', 502);
+                }
+
+                const authString = this.generateAuthString(credentials.email, imapToken);
+                const messages = await this.getEmailsViaImap(
+                    credentials.email,
+                    authString,
+                    options.mailbox,
+                    fetchLimit
+                );
+
+                return { messages, method: 'imap' };
+            };
+
+            if (strategy === 'GRAPH_ONLY') {
                 return fetchViaGraph();
             }
-        }
 
-        try {
-            return await fetchViaGraph();
-        } catch (graphErr) {
-            logger.warn({ graphErr, email: credentials.email }, 'Graph API failed, fallback to IMAP');
-            return fetchViaImap();
+            if (strategy === 'IMAP_ONLY') {
+                return fetchViaImap();
+            }
+
+            if (strategy === 'IMAP_FIRST') {
+                try {
+                    return await fetchViaImap();
+                } catch (imapErr) {
+                    logger.warn({ imapErr, email: credentials.email }, 'IMAP failed, fallback to Graph API');
+                    return fetchViaGraph();
+                }
+            }
+
+            try {
+                return await fetchViaGraph();
+            } catch (graphErr) {
+                logger.warn({ graphErr, email: credentials.email }, 'Graph API failed, fallback to IMAP');
+                return fetchViaImap();
+            }
+        };
+
+        const waitSeconds = Math.min(Math.max(options.waitSeconds ?? 0, 0), 30);
+        const deadline = Date.now() + waitSeconds * 1000;
+
+        while (true) {
+            const rawResult = await fetchRawOnce();
+            const filteredMessages = filterAndFormatMessages(rawResult.messages, {
+                from: options.from,
+                subject: options.subject,
+                since: options.since,
+                match: options.match,
+                includeHtml: options.includeHtml,
+                maxTextLength: options.maxTextLength,
+                limit: targetLimit,
+            });
+
+            if (filteredMessages.length > 0 || Date.now() >= deadline) {
+                return {
+                    email: credentials.email,
+                    mailbox: options.mailbox,
+                    count: filteredMessages.length,
+                    messages: filteredMessages,
+                    method: rawResult.method,
+                };
+            }
+
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) {
+                return {
+                    email: credentials.email,
+                    mailbox: options.mailbox,
+                    count: 0,
+                    messages: [],
+                    method: rawResult.method,
+                };
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, Math.min(2000, remainingMs)));
         }
     },
 

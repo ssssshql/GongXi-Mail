@@ -3,6 +3,8 @@ import fastifyCookie from '@fastify/cookie';
 import fastifyCors from '@fastify/cors';
 import fastifyHelmet from '@fastify/helmet';
 import fastifyStatic from '@fastify/static';
+import fastifySwagger from '@fastify/swagger';
+import fastifySwaggerUi from '@fastify/swagger-ui';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -12,6 +14,7 @@ import authPlugin from './plugins/auth.js';
 import { isApiOrAdminPath, shouldServeSpaIndex } from './lib/http.js';
 import { ensurePrecompressedAssets } from './lib/static-compression.js';
 import { logger } from './lib/logger.js';
+import { buildLlmsTxt } from './modules/mail/llms-doc.js';
 
 // Routes
 import authRoutes from './modules/auth/auth.routes.js';
@@ -55,6 +58,56 @@ export async function buildApp() {
     // 自定义插件
     await fastify.register(errorPlugin);
     await fastify.register(authPlugin);
+
+    // OpenAPI 3.0 文档（仅暴露外部 /api/* 与 /health，隐藏管理后台路由）
+    await fastify.register(fastifySwagger, {
+        openapi: {
+            openapi: '3.0.3',
+            info: {
+                title: 'GongXi-Mail API',
+                description: 'Email pool & Microsoft OAuth2 inbox retrieval API designed for scripts and LLM agents.',
+                version: '2.0.0',
+            },
+            tags: [
+                { name: 'Mail API', description: 'External email pool and message retrieval endpoints' },
+            ],
+            components: {
+                securitySchemes: {
+                    apiKeyAuth: {
+                        type: 'apiKey',
+                        in: 'header',
+                        name: 'X-API-Key',
+                        description: 'API Key passed via X-API-Key header (or Authorization: Bearer sk_xxx).',
+                    },
+                },
+            },
+        },
+        transform: ({ schema, url }) => {
+            if (url.startsWith('/admin')) {
+                return { schema: { ...schema, hide: true }, url };
+            }
+            return { schema, url };
+        },
+    });
+
+    await fastify.register(fastifySwaggerUi, {
+        routePrefix: '/docs',
+        uiConfig: {
+            docExpansion: 'list',
+            deepLinking: true,
+        },
+    });
+
+    fastify.get('/openapi.json', { schema: { hide: true } }, async () => {
+        return fastify.swagger();
+    });
+
+    fastify.get('/llms.txt', { schema: { hide: true } }, async (request, reply) => {
+        const protocol = request.protocol || 'http';
+        const host = request.headers.host;
+        const baseUrl = host ? `${protocol}://${host}` : '';
+        return reply.type('text/markdown; charset=utf-8').send(buildLlmsTxt(baseUrl));
+    });
 
     fastify.addHook('onRequest', async (request, reply) => {
         reply.header('x-request-id', request.id);

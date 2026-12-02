@@ -113,21 +113,27 @@ npm run test
 
 ## API 文档
 
+### LLM / OpenAPI 文档
+
+- **LLM 专用 Markdown 文档**: `GET /llms.txt`
+- **OpenAPI 3.0 Schema**: `GET /openapi.json`
+- **交互式 Swagger UI**: `GET /docs`
+
 ### 外部 API (`/api/*`)
 
-需要在 HTTP Header 中携带 API Key：`X-API-Key: sk_xxx`
+需要在 HTTP Header 中携带 API Key：`X-API-Key: sk_xxx`（或 `Authorization: Bearer sk_xxx`）
 
 #### 接口列表
 
 | 接口 | 说明 | 注意事项 |
 |------|------|----------|
 | `/api/get-email` | 获取一个未使用的邮箱地址 | 会标记为当前 Key 已使用 |
-| `/api/mail_new` | 获取最新邮件 | - |
-| `/api/mail_text` | 获取最新邮件文本 (脚本友好) | 可用正则提取内容 |
-| `/api/mail_all` | 获取所有邮件 | - |
+| `/api/mail_new` | 获取最新邮件（默认 `limit=1`） | 支持过滤、纯文本兜底与 `waitSeconds` 长轮询 |
+| `/api/mail_text` | 获取匹配邮件文本/验证码（默认查最近 5 封） | 支持 `format=text\|json` |
+| `/api/mail_all` | 获取多封邮件（默认 `limit=20`，最大 100） | 默认不返回 `html` 以节省上下文 |
 | `/api/process-mailbox` | 清空邮箱 | `data.deletedCount` 为删除数量 |
-| `/api/list-emails` | 获取系统所有可用邮箱 | - |
-| `/api/pool-stats` | 邮箱池统计 | - |
+| `/api/list-emails` | 获取系统所有可用邮箱 | 支持 `group` 分组过滤 |
+| `/api/pool-stats` | 邮箱池统计 | 支持 `group` 分组过滤 |
 | `/api/reset-pool` | 重置分配记录 | 释放当前 Key 占用的所有邮箱标记 |
 
 #### 使用流程
@@ -135,36 +141,45 @@ npm run test
 1. **获取邮箱**：
    ```bash
    curl -X POST "/api/get-email" -H "X-API-Key: sk_xxx"
-   # {"success": true, "data": {"email": "xxx@outlook.com"}}
+   # {"success": true, "data": {"email": "xxx@outlook.com", "id": 1}}
    ```
 
-2. **获取邮件内容 (推荐)**：
-   自动提取验证码（6位数字）：
+2. **等待并提取验证码 (推荐)**：
    ```bash
-   curl "/api/mail_text?email=xxx@outlook.com&match=\\d{6}" -H "X-API-Key: sk_xxx"
+   curl "/api/mail_text?email=xxx@outlook.com&from=github&match=(\\d{6})&waitSeconds=15" -H "X-API-Key: sk_xxx"
    # 返回: 123456
    ```
 
-3. **获取完整邮件 (JSON)**：
+3. **获取结构化邮件 (JSON，默认不含冗长 HTML)**：
    ```bash
    curl -X POST "/api/mail_new" -H "X-API-Key: sk_xxx" \
-     -d '{"email": "xxx@outlook.com"}'
+     -H "Content-Type: application/json" \
+     -d '{"email": "xxx@outlook.com", "waitSeconds": 15}'
    ```
 
 #### 参数说明
 
-**通用参数**：
-| 参数 | 说明 |
-|------|------|
-| email | 邮箱地址（必填） |
-| mailbox | 文件夹：inbox/junk |
-| socks5 | SOCKS5 代理 |
-| http | HTTP 代理 |
+**收信通用参数 (`/api/mail_new`, `/api/mail_all`, `/api/mail_text`)**：
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `email` | 邮箱地址（`auto=true` 时可省略） | - |
+| `auto` | 为 `true` 时自动分配未使用邮箱并标记已用 | `false` |
+| `group` | 分组名称（配合 `auto=true` 或池管理接口使用） | - |
+| `mailbox` | 文件夹：`inbox` / `junk` | `inbox` |
+| `limit` | 返回/检索数量上限（1-100） | `1` / `20` / `5` |
+| `from` | 发件人模糊过滤（不区分大小写） | - |
+| `subject` | 主题模糊过滤（不区分大小写） | - |
+| `since` | 仅返回此时间之后的邮件（ISO 8601 或 Unix 时间戳） | - |
+| `match` | 正则表达式，提取文本/主题中的匹配内容（如 `(\d{6})`） | - |
+| `includeHtml` | 是否包含原始 `html` 字段（设为 `false` 可大幅减少 Token 消耗） | `false` |
+| `maxTextLength` | 限制单封邮件 `text` 最大字符数（100-50000） | - |
+| `waitSeconds` | 短轮询等待新邮件秒数（0-30，服务端每 2 秒检查一次） | `0` |
+| `socks5` / `http` | SOCKS5 / HTTP 代理 | - |
 
 **`/api/mail_text` 专用参数**：
-| 参数 | 说明 |
-|------|------|
-| match | 正则表达式，用于提取特定内容 (例如 `\d{6}`) |
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `format` | 返回格式：`text`（纯文本）或 `json` | `text` |
 
 ## 操作日志 Action 命名
 
